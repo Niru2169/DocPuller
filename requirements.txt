@@ -1,0 +1,6 @@
+# Rendering of panels, tables and summaries
+rich>=13.0
+
+# Keyboard-driven menus, check-lists and the directory browser.
+# Works on Windows without the _curses extension.
+prompt_toolkit>=3.0
