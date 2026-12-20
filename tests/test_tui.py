@@ -48,10 +48,14 @@ class TUIStateTests(unittest.TestCase):
         finally:
             tui.prompt = original
 
+        from types import SimpleNamespace
+
         escape_bindings = [b for b in captured["key_bindings"].bindings if Keys.Escape in b.keys]
         self.assertTrue(escape_bindings)
-        with self.assertRaises(EOFError):
-            escape_bindings[0].handler(None)
+
+        app = SimpleNamespace(exit=lambda exception=None: setattr(app, "exception", exception))
+        escape_bindings[0].handler(SimpleNamespace(app=app))
+        self.assertIsInstance(app.exception, EOFError)
 
     def test_ask_text_only_uses_supported_prompt_kwargs(self) -> None:
         import inspect

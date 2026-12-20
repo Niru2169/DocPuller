@@ -105,7 +105,10 @@ def ask_text(
 
     @bindings.add("escape")
     def _cancel(event) -> None:
-        raise EOFError
+        # Raising directly here would blow up inside prompt_toolkit's event
+        # loop.  exit(exception=...) lets the loop shut down cleanly first,
+        # then re-raises EOFError to the caller.
+        event.app.exit(exception=EOFError())
 
     return prompt(
         message,
