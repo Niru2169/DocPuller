@@ -87,6 +87,58 @@ class TUIStateTests(unittest.TestCase):
         self.assertEqual(picker.checked, {1})
         self.assertTrue(isinstance(picker.render(), list))
 
+    def test_save_prompts_and_declines_overwrite_by_default(self) -> None:
+        import docpuller.tui as tui
+
+        existing = Path(self.root) / "existing.txt"
+        existing.write_text("KEEP", encoding="utf-8")
+        chosen = Path(self.root) / "chosen.txt"
+
+        app = tui.TUIApp(output_path=str(chosen))
+        app.entries = self.entries
+        app.model.select_all(self.entries)
+
+        responses = iter([str(existing), str(chosen)])
+        decisions: list = []
+        fake_ask = lambda message, **kwargs: next(responses)
+
+        def fake_choose(title, options, **kwargs):
+            decisions.append((title, kwargs.get("default")))
+            return 0  # "No - choose a different name"
+
+        original_ask, original_choose = tui.ask_text, tui.choose
+        tui.ask_text, tui.choose = fake_ask, fake_choose
+        try:
+            app.compile_output()
+        finally:
+            tui.ask_text, tui.choose = original_ask, original_choose
+
+        self.assertEqual(decisions[0][1], 0)
+        self.assertEqual(existing.read_text(encoding="utf-8"), "KEEP")
+        self.assertTrue(chosen.exists())
+        self.assertEqual(app.output_path, str(chosen))
+
+    def test_save_overwrites_only_after_explicit_yes(self) -> None:
+        import docpuller.tui as tui
+
+        existing = Path(self.root) / "existing.txt"
+        existing.write_text("OLD", encoding="utf-8")
+
+        app = tui.TUIApp(output_path=str(Path(self.root) / "unused.txt"))
+        app.entries = self.entries
+        app.model.select_all(self.entries)
+
+        original_ask, original_choose = tui.ask_text, tui.choose
+        tui.ask_text = lambda message, **kwargs: str(existing)
+        tui.choose = lambda title, options, **kwargs: 1  # "Yes - overwrite"
+        try:
+            app.compile_output()
+        finally:
+            tui.ask_text, tui.choose = original_ask, original_choose
+
+        self.assertNotEqual(existing.read_text(encoding="utf-8"), "OLD")
+        self.assertEqual(app.output_path, str(existing))
+
     def test_browser_builds_directory_rows(self) -> None:
         browser = _Browser(self.root, self.entries, set())
         kinds = [row[0] for row in browser.rows]

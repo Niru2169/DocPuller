@@ -27,6 +27,8 @@ standard Windows Python installations.
   select / deselect by path regex.
 - **Preview** — bounded, encoding-aware peek at file contents before you
   decide, with a visible `…truncated…` marker.
+- **Safe saves** — timestamped default filename, a filename prompt before every
+  save, and an overwrite confirmation that defaults to **No**.
 - **Robust I/O** — UTF-8 preferred; BOM detection; automatic fallback to
   `cp1252` and `latin-1`; per-file errors are recorded and skipped instead of
   aborting.
@@ -82,17 +84,26 @@ Quit
 | `a` / `n` | In a checklist: select all / select none |
 | `Ctrl-C` | Cancel the current picker |
 
-`compiled_output.txt` is written to the current working directory by default;
-use **Change output path** to choose another location.
+When you choose **Compile**, the program asks for the filename before saving.
+The default is timestamped, e.g. `compiled_output_20261221_153012.txt`, in the
+current working directory. If that file already exists you get a warning and an
+overwrite question whose **default answer is No** — press `↓` then `Enter` to
+choose Yes. Choosing No returns you to the filename prompt so you can pick a
+different name; `Esc` or a blank name cancels the save. Use **Change output
+path** to set a reusable custom location.
 
 ### Non-interactive scripting
 
 For automation, skip the TUI entirely and compile every matching file:
 
 ```powershell
-python main.py --compile-all --root .\docs --output compiled_output.txt `
+python main.py --compile-all --root .\docs `
     --exclude-dir tmp --exclude-pattern 'draft/'
 ```
+
+Without `--output`, a timestamped name such as
+`compiled_output_20261221_153012.txt` is used. `--compile-all` never overwrites
+an existing file unless you explicitly pass `--force`.
 
 Run `python main.py --help` for the full option list.
 

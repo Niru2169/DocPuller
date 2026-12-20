@@ -15,6 +15,7 @@ Run ``python main.py --help`` for all options.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from docpuller import (
@@ -23,6 +24,7 @@ from docpuller import (
     ScanConfig,
     SelectionModel,
     TUIApp,
+    default_output_name,
     human_size,
 )
 
@@ -33,7 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Consolidate .md and .txt files into compiled_output.txt.",
     )
     parser.add_argument("--root", default=None, help="Starting directory (default: current directory)")
-    parser.add_argument("--output", default="compiled_output.txt", help="Output file path")
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="Output file path (default: compiled_output_<timestamp>.txt)",
+    )
     parser.add_argument(
         "--extensions",
         nargs="+",
@@ -48,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--compile-all",
         action="store_true",
         help="Skip the TUI and compile every matching file",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow --compile-all to overwrite an existing output file",
     )
     return parser
 
@@ -72,7 +83,15 @@ def run_cli(args: argparse.Namespace) -> int:
     model.select_all(result.entries)
 
     compiler = Compiler()
-    compiled = compiler.compile(result.entries, args.output)
+    output_path = args.output or default_output_name()
+    if os.path.exists(output_path) and not args.force:
+        print(
+            f"Refusing to overwrite existing file: {output_path}\n"
+            "Use --force to overwrite, or choose a different --output.",
+            file=sys.stderr,
+        )
+        return 2
+    compiled = compiler.compile(result.entries, output_path)
 
     print(
         f"Scanned {result.stats.files_examined:,} file(s) in "
@@ -83,7 +102,7 @@ def run_cli(args: argparse.Namespace) -> int:
     for error in result.stats.errors:
         print(f"Scan issue: {error}")
     print(
-        f"Compiled {compiled.files_written} file(s) -> {args.output} "
+        f"Compiled {compiled.files_written} file(s) -> {output_path} "
         f"({human_size(compiled.bytes_written)})."
     )
     for error in compiled.errors:
@@ -101,7 +120,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\nInterrupted by user.", file=sys.stderr)
         return 130
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, EOFError) as exc:
         print(f"Fatal error: {exc}", file=sys.stderr)
         return 1
 

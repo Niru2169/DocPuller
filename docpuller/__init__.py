@@ -11,7 +11,8 @@ scanning / filtering / compilation logic can be tested independently of the UI:
     scanner     -- lazy, error-tolerant ``os.walk`` traversal
     textio      -- encoding detection and chunked (streaming) decoding
     preview     -- bounded, encoding-aware file previews
-    compiler    -- streaming writer that produces ``compiled_output.txt``
+    compiler    -- streaming writer that produces the compiled document
+    utils       -- timestamped default output filename
     tui         -- rich + prompt_toolkit interactive interface
 """
 
@@ -21,6 +22,7 @@ from .scanner import FileScanner, ScanResult, ScanStats
 from .textio import TextReader, human_size
 from .preview import FilePreviewer, Preview
 from .compiler import Compiler, CompileResult
+from .utils import default_output_name
 from .tui import TUIApp
 
 __version__ = "1.0.0"
@@ -39,5 +41,6 @@ __all__ = [
     "Preview",
     "Compiler",
     "CompileResult",
+    "default_output_name",
     "TUIApp",
 ]

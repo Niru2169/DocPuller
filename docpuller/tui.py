@@ -36,6 +36,7 @@ from .models import FileEntry, ScanConfig, SelectionModel
 from .preview import FilePreviewer, Preview
 from .scanner import FileScanner
 from .textio import TextReader, human_size
+from .utils import default_output_name
 
 __all__ = ["TUIApp", "choose", "checklist", "browse"]
 
@@ -438,10 +439,13 @@ def browse(root: str, entries: Sequence[FileEntry], selected: Set[str]) -> Optio
 class TUIApp:
     """Top-level application object coordinating scanning, selection and output."""
 
-    def __init__(self, start_root: Optional[str] = None, output_path: str = "compiled_output.txt") -> None:
+    def __init__(self, start_root: Optional[str] = None, output_path: Optional[str] = None) -> None:
         self.console = Console()
         self.config = ScanConfig(root=start_root or os.getcwd())
-        self.output_path = output_path
+        self.output_path = output_path or default_output_name()
+        # True while the user has not chosen a custom output path.  A fresh
+        # timestamp is generated for each subsequent save in that case.
+        self._auto_output_path = output_path is None
         self.entries: List[FileEntry] = []
         self.stats = None
         self.truncated = False
@@ -649,6 +653,40 @@ class TUIApp:
         if not self.model:
             self.console.print("[yellow]Nothing selected. Choose files first.[/yellow]")
             return
+
+        if self._auto_output_path:
+            self.output_path = default_output_name()
+        offered = self.output_path
+        accepted_default = False
+
+        # Keep asking until we have a name that is either new or explicitly
+        # approved for overwrite.  Esc / blank input cancels the whole save.
+        while True:
+            try:
+                path = ask_text("Save compiled output to: ", default=offered)
+            except (EOFError, KeyboardInterrupt):
+                self.console.print("[yellow]Save cancelled.[/yellow]")
+                return
+            if not path:
+                self.console.print("[yellow]Save cancelled (no filename).[/yellow]")
+                return
+
+            accepted_default = path == offered
+            if os.path.exists(path):
+                answer = choose(
+                    f"WARNING: file already exists:\n  {path}\nOverwrite it?",
+                    ["No - choose a different name", "Yes - overwrite"],
+                    default=0,  # non-destructive by default; user must move to Yes
+                )
+                if answer != 1:
+                    offered = path
+                    continue
+            break
+
+        self.output_path = path
+        if not accepted_default:
+            self._auto_output_path = False
+
         selected = [e for e in self.entries if e.path in self.model.paths]
         self.console.print(f"[bold]Compiling {len(selected)} file(s) to {self.output_path}…[/bold]")
         try:
@@ -663,8 +701,17 @@ class TUIApp:
         for error in result.errors:
             self.console.print(f"[yellow]Skipped: {error}[/yellow]")
 
+        if self._auto_output_path:
+            self.output_path = default_output_name()
+
     def change_output_path(self) -> None:
-        self.output_path = ask_text("Output file path: ", default=self.output_path)
+        try:
+            path = ask_text("Output file path: ", default=self.output_path)
+        except (EOFError, KeyboardInterrupt):
+            return
+        if path:
+            self.output_path = path
+            self._auto_output_path = False
 
     # -- main loop ---------------------------------------------------------
     def run(self) -> None:

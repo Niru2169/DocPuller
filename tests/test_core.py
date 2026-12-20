@@ -116,6 +116,44 @@ class CoreTests(unittest.TestCase):
         self.assertIn("Hello from a", text)
         self.assertIn("Second file", text)
 
+    def test_default_output_name_has_timestamp(self) -> None:
+        from datetime import datetime
+
+        from docpuller.utils import TIMESTAMP_PATTERN, default_output_name
+
+        self.assertEqual(
+            default_output_name(when=datetime(2026, 12, 21, 15, 30, 12)),
+            "compiled_output_20261221_153012.txt",
+        )
+        self.assertTrue(TIMESTAMP_PATTERN.match("20261221_153012"))
+
+    def test_cli_refuses_to_overwrite_without_force(self) -> None:
+        import argparse
+
+        import main
+
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        output = out_dir / "cli.txt"
+        output.write_text("OLD", encoding="utf-8")
+        namespace = argparse.Namespace(
+            root=str(self.root),
+            output=str(output),
+            extensions=[".md", ".txt"],
+            include_pattern=[],
+            exclude_pattern=[],
+            include_dir=[],
+            exclude_dir=["out"],
+            compile_all=True,
+            force=False,
+        )
+        self.assertEqual(main.run_cli(namespace), 2)
+        self.assertEqual(output.read_text(encoding="utf-8"), "OLD")
+
+        namespace.force = True
+        self.assertEqual(main.run_cli(namespace), 0)
+        self.assertNotEqual(output.read_text(encoding="utf-8"), "OLD")
+
     def test_compiler_heading_is_relative_path(self) -> None:
         # An explicit base dir makes the expectation deterministic: headings
         # must contain subdirectories, not just the basename.
