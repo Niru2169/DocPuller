@@ -80,7 +80,7 @@ Quit
 | `↑` / `↓` | Move through a menu or file list (cyclically) |
 | `Enter` | Select an item; open a folder in the browser; apply a list |
 | `Space` | Toggle a file in a checklist / browser |
-| `Esc` | Accept the browser selection / cancel a menu |
+| `Esc` | Accept the browser selection / cancel a menu or text prompt |
 | `a` / `n` | In a checklist: select all / select none |
 | `Ctrl-C` | Cancel the current picker |
 
@@ -89,8 +89,8 @@ The default is timestamped, e.g. `compiled_output_20261221_153012.txt`, in the
 current working directory. If that file already exists you get a warning and an
 overwrite question whose **default answer is No** — press `↓` then `Enter` to
 choose Yes. Choosing No returns you to the filename prompt so you can pick a
-different name; `Esc` or a blank name cancels the save. Use **Change output
-path** to set a reusable custom location.
+different name; `Esc` or a blank name cancels the save (`Esc` cancels text
+prompts generally). Use **Change output path** to set a reusable custom location.
 
 ### Non-interactive scripting
 

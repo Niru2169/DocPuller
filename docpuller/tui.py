@@ -95,12 +95,24 @@ def ask_text(
     default: str = "",
     validator: Optional[Validator] = None,
 ) -> str:
-    """Prompt for a single line of text with optional validation."""
+    """Prompt for a single line of text with optional validation.
+
+    ``Esc`` cancels the prompt by raising :class:`EOFError`; arrow keys are
+    unaffected because prompt_toolkit consumes their full escape sequences as
+    single keypresses before this binding can fire.
+    """
+    bindings = KeyBindings()
+
+    @bindings.add("escape")
+    def _cancel(event) -> None:
+        raise EOFError
+
     return prompt(
         message,
         default=default,
         validator=validator,
         validate_while_typing=False,
+        key_bindings=bindings,
     ).strip()
 
 

@@ -120,7 +120,10 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\nInterrupted by user.", file=sys.stderr)
         return 130
-    except (OSError, ValueError, EOFError) as exc:
+    except EOFError:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+    except (OSError, ValueError) as exc:
         print(f"Fatal error: {exc}", file=sys.stderr)
         return 1
 

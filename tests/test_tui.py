@@ -31,6 +31,28 @@ class TUIStateTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_ask_text_escape_binding_cancels(self) -> None:
+        import docpuller.tui as tui
+        from prompt_toolkit.keys import Keys
+
+        captured = {}
+        original = tui.prompt
+
+        def fake_prompt(message, **kwargs):
+            captured.update(kwargs)
+            return "ok"
+
+        tui.prompt = fake_prompt
+        try:
+            tui.ask_text("X: ")
+        finally:
+            tui.prompt = original
+
+        escape_bindings = [b for b in captured["key_bindings"].bindings if Keys.Escape in b.keys]
+        self.assertTrue(escape_bindings)
+        with self.assertRaises(EOFError):
+            escape_bindings[0].handler(None)
+
     def test_ask_text_only_uses_supported_prompt_kwargs(self) -> None:
         import inspect
 
