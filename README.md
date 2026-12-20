@@ -103,16 +103,20 @@ Run `python main.py --help` for the full option list.
 For every selected file, the compiler writes exactly:
 
 ```
-[Original File Name]
+[relative/path/from/invocation/directory.md]
 ================================================================================
 <complete content of the source file, encoded as UTF-8>
 ================================================================================
 
 ```
 
-The file name is the original basename (not the relative path). A single blank
-line separates consecutive file blocks. Line endings from the source are
-preserved, and the output itself is always UTF-8.
+The heading is the file's **path relative to the directory from which the
+program was called** (e.g. `docs/guides/intro.txt`), normalized to forward
+slashes. Files outside that directory get a `../`-prefixed path; on Windows,
+paths on a different drive fall back to the absolute path. A single blank line
+separates consecutive file blocks. Line endings from the source are preserved,
+and the output itself is always UTF-8. Programmatic callers can override the
+heading base with `Compiler(base_dir=...)`.
 
 ---
 

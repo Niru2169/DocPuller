@@ -108,12 +108,26 @@ class CoreTests(unittest.TestCase):
 
         text = output.read_text(encoding="utf-8")
         lines = text.splitlines()
-        for name in ("a.md", "b.txt", "skip.md", "root.txt"):
-            index = lines.index(f"[{name}]")
+        for entry in entries:
+            heading = Compiler._heading_for(entry, os.getcwd())
+            index = lines.index(f"[{heading}]")
             self.assertEqual(set(lines[index + 1]), {"="})
             self.assertTrue(len(lines[index + 1]) >= 10)
         self.assertIn("Hello from a", text)
         self.assertIn("Second file", text)
+
+    def test_compiler_heading_is_relative_path(self) -> None:
+        # An explicit base dir makes the expectation deterministic: headings
+        # must contain subdirectories, not just the basename.
+        compiler = Compiler(base_dir=str(self.root))
+        output = self.root / "relative.txt"
+        entries = FileScanner(ScanConfig(root=str(self.root))).collect().entries
+        compiler.compile(entries, str(output))
+        text = output.read_text(encoding="utf-8")
+        self.assertIn("[docs/a.md]", text)
+        self.assertIn("[docs/nested/b.txt]", text)
+        self.assertIn("[root.txt]", text)
+        self.assertNotIn("[b.txt]", text)
 
     def test_compiler_preserves_original_line_endings(self) -> None:
         # Write bytes directly: text-mode writing on Windows would itself

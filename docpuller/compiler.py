@@ -29,11 +29,13 @@ class Compiler:
 
     The output format for every file is strictly::
 
-        [Original File Name]
+        [relative/path/from/invocation/directory.md]
         ================================================================================
         <complete, accurately encoded file content>
         ================================================================================
 
+    The heading is the file's path relative to the directory the program was
+    called from (override with ``base_dir``), using forward slashes.  It is
     followed by a blank line.  Content is streamed chunk-by-chunk, so file
     size does not affect memory usage.  A failure in one file is recorded and
     the remaining files are still compiled.
@@ -44,10 +46,26 @@ class Compiler:
         reader: Optional[TextReader] = None,
         separator: str = DEFAULT_SEPARATOR,
         output_encoding: str = "utf-8",
+        base_dir: Optional[str] = None,
     ) -> None:
         self.reader = reader or TextReader()
         self.separator = separator
         self.output_encoding = output_encoding
+        # Headings are relative to this directory.  ``None`` means the working
+        # directory the program was launched from.
+        self.base_dir = base_dir
+
+    @staticmethod
+    def _heading_for(entry: FileEntry, base_dir: str) -> str:
+        """Return the file's path relative to ``base_dir`` (forward slashes)."""
+        absolute = os.path.abspath(entry.path)
+        try:
+            relative = os.path.relpath(absolute, base_dir)
+        except ValueError:
+            # On Windows, relpath() cannot cross drives; fall back to the
+            # absolute path rather than aborting the compilation.
+            relative = absolute
+        return relative.replace(os.sep, "/")
 
     def compile(
         self,
@@ -57,6 +75,7 @@ class Compiler:
     ) -> CompileResult:
         result = CompileResult(output_path=output_path)
         separator_bytes = (self.separator + "\n").encode(self.output_encoding)
+        base_dir = os.path.abspath(self.base_dir or os.getcwd())
 
         parent = os.path.dirname(os.path.abspath(output_path))
         if parent:
@@ -65,7 +84,8 @@ class Compiler:
         with open(output_path, "wb") as output:
             for index, entry in enumerate(entries, start=1):
                 try:
-                    header = f"[{entry.name}]\n".encode(self.output_encoding)
+                    heading = self._heading_for(entry, base_dir)
+                    header = f"[{heading}]\n".encode(self.output_encoding)
                     output.write(header)
                     output.write(separator_bytes)
                     written = len(header) + len(separator_bytes)

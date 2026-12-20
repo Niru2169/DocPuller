@@ -31,7 +31,11 @@ class FileEntry:
 
     @property
     def name(self) -> str:
-        """The *original file name* used in the compiled output header."""
+        """The original file name (basename), used for display and extension checks.
+
+        Compiled output headings use :meth:`Compiler._heading_for` instead, so
+        they show the path relative to the invocation directory.
+        """
         return os.path.basename(self.path)
 
     @property

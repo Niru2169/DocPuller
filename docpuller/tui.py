@@ -473,6 +473,7 @@ class TUIApp:
         table.add_row("Candidates", str(len(self.entries)) + (" (truncated)" if self.truncated else ""))
         table.add_row("Selected", str(len(self.model)))
         table.add_row("Output", escape(self.output_path))
+        table.add_row("Heading base", escape(os.getcwd()))
         if self.stats:
             table.add_row("Directories visited", str(self.stats.directories_visited))
             table.add_row("Files examined", str(self.stats.files_examined))
