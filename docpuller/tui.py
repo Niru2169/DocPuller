@@ -21,10 +21,12 @@ from typing import List, Optional, Sequence, Set, Tuple
 
 from prompt_toolkit import Application, prompt
 from prompt_toolkit.application.current import get_app
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import Layout
-from prompt_toolkit.layout.containers import Window
-from prompt_toolkit.layout.controls import FormattedTextControl
+from prompt_toolkit.layout.containers import HSplit, Window
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.styles import Style
 from prompt_toolkit.validation import ValidationError, Validator
 from rich.console import Console
@@ -39,7 +41,7 @@ from .scanner import FileScanner
 from .textio import TextReader, human_size
 from .utils import default_output_name
 
-__all__ = ["TUIApp", "choose", "checklist", "browse"]
+__all__ = ["TUIApp", "choose", "checklist", "browse", "ask_path"]
 
 STYLE = Style(
     [
@@ -55,7 +57,7 @@ STYLE = Style(
     ]
 )
 
-DEFAULT_HINT = "↑/↓ move  •  Enter select  •  Esc cancel"
+DEFAULT_HINT = "↑/↓ move  •  Enter select  •  Esc cancel  •  Ctrl-C quit"
 
 # prompt_toolkit waits this long after a bare Esc to decide whether it is the
 # Esc key or the start of an arrow-key sequence.  The 0.5s default makes Esc
@@ -71,20 +73,16 @@ def _shorten_timeouts() -> None:
     app.timeoutlen = ESCAPE_TIMEOUT
 
 
+def _install_quit_binding(bindings: KeyBindings) -> None:
+    """Ctrl-C always quits the whole program, never just a local picker."""
+    @bindings.add("c-c", eager=True)
+    def _quit(event) -> None:
+        event.app.exit(exception=KeyboardInterrupt())
+
+
 # ---------------------------------------------------------------------------
 # Validators
 # ---------------------------------------------------------------------------
-class DirectoryValidator(Validator):
-    """Accept only non-empty paths that are existing directories."""
-
-    def validate(self, document) -> None:
-        text = document.text.strip()
-        if not text:
-            raise ValidationError(message="A directory is required.", cursor_position=len(document.text))
-        if not os.path.isdir(os.path.expanduser(text)):
-            raise ValidationError(message="Not an existing directory.", cursor_position=len(document.text))
-
-
 class RegexValidator(Validator):
     """Accept blank input or a compilable regular expression."""
 
@@ -123,6 +121,8 @@ def ask_text(
         # loop.  exit(exception=...) lets the loop shut down cleanly first,
         # then re-raises EOFError to the caller.
         event.app.exit(exception=EOFError())
+
+    _install_quit_binding(bindings)
 
     return prompt(
         message,
@@ -222,9 +222,7 @@ def choose(
     def _cancel(event) -> None:
         event.app.exit()
 
-    @bindings.add("c-c")
-    def _interrupt(event) -> None:
-        event.app.exit()
+    _install_quit_binding(bindings)
 
     return _run_picker(picker, bindings)
 
@@ -257,7 +255,7 @@ def checklist(
     title: str,
     options: Sequence[str],
     initially_checked: Sequence[int] = (),
-    hints: str = "↑/↓ move  •  Space toggle  •  Enter apply  •  Esc cancel",
+    hints: str = "↑/↓ move  •  Space toggle  •  Enter apply  •  Esc cancel  •  Ctrl-C quit",
 ) -> Optional[Set[int]]:
     """Show a multi-select list; return checked indices or ``None``."""
     picker = _CheckPicker(title, options, hints, initially_checked)
@@ -297,9 +295,7 @@ def checklist(
     def _cancel(event) -> None:
         event.app.exit()
 
-    @bindings.add("c-c")
-    def _interrupt(event) -> None:
-        event.app.exit()
+    _install_quit_binding(bindings)
 
     return _run_picker(picker, bindings)
 
@@ -419,7 +415,7 @@ class _Browser:
         fragments.append(
             (
                 "class:hint",
-                "↑/↓ move  •  Space/Enter toggle file  •  Enter open folder  •  Esc done  •  Ctrl-C cancel",
+                "↑/↓ move  •  Space/Enter toggle file  •  Enter opens folder  •  Enter on Done applies  •  Esc cancel  •  Ctrl-C quit",
             )
         )
         return fragments
@@ -454,15 +450,261 @@ def browse(root: str, entries: Sequence[FileEntry], selected: Set[str]) -> Optio
             _refresh(event, browser)
 
     @bindings.add("escape", eager=True)
-    def _done(event) -> None:
-        browser.result = set(browser.selected)
+    def _cancel(event) -> None:
+        # Esc is cancel everywhere: leave result None so nothing is applied.
         event.app.exit()
 
-    @bindings.add("c-c")
+    _install_quit_binding(bindings)
+
+    return _run_picker(browser, bindings)
+
+
+# ---------------------------------------------------------------------------
+# Path prompt (textbox + filesystem browser)
+# ---------------------------------------------------------------------------
+class _PathPrompt:
+    """State for a combined path textbox and filesystem browser.
+
+    The textbox is focused from the start, so typing a path works immediately.
+    ``Ctrl-B`` moves focus to the browser for mouse-free navigation; choosing a
+    file copies its path back into the textbox, while ``[ Use this folder ]``
+    accepts the directory currently being browsed.
+    """
+
+    MAX_VISIBLE = 500
+
+    def __init__(
+        self,
+        default: str,
+        must_exist: bool,
+        must_be_dir: bool,
+        relative_to: Optional[str],
+        start_dir: Optional[str],
+    ) -> None:
+        self.must_exist = must_exist
+        self.must_be_dir = must_be_dir
+        self.relative_to = os.path.abspath(relative_to) if relative_to else None
+
+        seed = os.path.expanduser(default or "")
+        if seed:
+            browse_from = seed if os.path.isdir(seed) else os.path.dirname(seed)
+        else:
+            browse_from = start_dir or os.getcwd()
+        self.current_dir = os.path.abspath(browse_from)
+        if not os.path.isdir(self.current_dir):
+            self.current_dir = os.getcwd()
+
+        self.buffer = Buffer()
+        self.buffer.text = default or ""
+        self.buffer.cursor_position = len(self.buffer.text)
+
+        self.in_list = False
+        self.error = ""
+        self.result: Optional[str] = None
+        self.rows: List[Tuple[str, str, Optional[str]]] = []
+        self.index = 0
+        self.text_window: Optional[Window] = None
+        self.list_window: Optional[Window] = None
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        rows: List[Tuple[str, str, Optional[str]]] = [
+            ("select", "[ Use this folder ]", self.current_dir)
+        ]
+        parent = os.path.dirname(self.current_dir)
+        if parent != self.current_dir:
+            rows.append(("up", "../ (parent)", parent))
+
+        directories: List[Tuple[str, str]] = []
+        files: List[Tuple[str, str]] = []
+        try:
+            with os.scandir(self.current_dir) as iterator:
+                for entry in iterator:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            directories.append((entry.name, entry.path))
+                        else:
+                            files.append((entry.name, entry.path))
+                    except OSError:
+                        continue
+        except OSError as exc:
+            self.error = f"Cannot read {self.current_dir}: {exc}"
+
+        sorted_dirs = sorted(directories, key=lambda item: item[0].lower())
+        for name, path in sorted_dirs[: self.MAX_VISIBLE]:
+            rows.append(("dir", name + "/", path))
+        if len(sorted_dirs) > self.MAX_VISIBLE:
+            rows.append(("note", f"… and {len(sorted_dirs) - self.MAX_VISIBLE} more folders", None))
+
+        sorted_files = sorted(files, key=lambda item: item[0].lower())
+        for name, path in sorted_files[: self.MAX_VISIBLE]:
+            rows.append(("file", name, path))
+        if len(sorted_files) > self.MAX_VISIBLE:
+            rows.append(("note", f"… and {len(sorted_files) - self.MAX_VISIBLE} more files", None))
+
+        self.rows = rows
+        self.index = 0
+
+    def render_list(self):
+        fragments = []
+        for index, (kind, label, _value) in enumerate(self.rows):
+            if kind == "file":
+                mark, style = "[ ]", "class:file"
+            elif kind == "dir":
+                mark, style = "[+]", "class:dir"
+            elif kind == "up":
+                mark, style = "[<]", "class:dir"
+            elif kind == "select":
+                mark, style = "[✓]", "class:ok"
+            else:
+                mark, style = "[…]", "class:hint"
+            active = self.in_list and index == self.index
+            pointer = "  > " if active else "    "
+            fragments.append(((f"class:selected {style}" if active else style), pointer + mark + " " + label + "\n"))
+        return fragments
+
+    def move(self, delta: int) -> None:
+        if self.rows:
+            self.index = (self.index + delta) % len(self.rows)
+
+    def _resolve(self, text: str) -> Optional[str]:
+        text = text.strip()
+        if not text:
+            self.error = "Enter a path."
+            return None
+        path = os.path.abspath(os.path.expanduser(text))
+        if self.must_exist and not os.path.exists(path):
+            self.error = "Path does not exist."
+            return None
+        if self.must_be_dir and not os.path.isdir(path):
+            self.error = "Not a directory."
+            return None
+        if self.relative_to:
+            path = os.path.relpath(path, self.relative_to).replace(os.sep, "/")
+        self.error = ""
+        return path
+
+    def _finish(self, event, text: str) -> None:
+        result = self._resolve(text)
+        if result is None:
+            event.app.invalidate()
+            return
+        self.result = result
+        event.app.exit(result=result)
+
+    def accept(self, event) -> None:
+        self._finish(event, self.buffer.text)
+
+    def activate(self, event) -> None:
+        if not self.rows:
+            return
+        kind, _label, value = self.rows[self.index]
+        if kind in ("dir", "up") and value:
+            self.current_dir = value
+            self.error = ""
+            self._rebuild()
+        elif kind == "select" and value:
+            self._finish(event, value)
+        elif kind == "file" and value:
+            self.buffer.text = value
+            self.buffer.cursor_position = len(value)
+            self.error = ""
+            self.in_list = False
+            if self.text_window is not None:
+                event.app.layout.focus(self.text_window)
+        event.app.invalidate()
+
+    def toggle_focus(self, event) -> None:
+        self.in_list = not self.in_list
+        self.error = ""
+        target = self.list_window if self.in_list else self.text_window
+        if target is not None:
+            event.app.layout.focus(target)
+        event.app.invalidate()
+
+
+def ask_path(
+    message: str,
+    default: str = "",
+    *,
+    must_exist: bool = True,
+    must_be_dir: bool = False,
+    relative_to: Optional[str] = None,
+    start_dir: Optional[str] = None,
+) -> Optional[str]:
+    """Ask for a path using a focused textbox plus browsable file tree.
+
+    ``Ctrl-B`` switches focus to the browser, ``Enter`` accepts the typed path,
+    ``Esc`` cancels (returns ``None``) and ``Ctrl-C`` quits the program.
+    """
+    picker = _PathPrompt(default, must_exist, must_be_dir, relative_to, start_dir)
+
+    text_control = BufferControl(buffer=picker.buffer, focusable=True)
+    picker.text_window = Window(content=text_control, height=1, wrap_lines=False)
+    picker.list_window = Window(content=FormattedTextControl(text=picker.render_list, focusable=True))
+
+    def hint():
+        if picker.error:
+            return [("class:err", picker.error)]
+        return [
+            (
+                "class:hint",
+                "Type a path here  •  Ctrl-B browse  •  Enter accept  •  Esc cancel  •  Ctrl-C quit",
+            )
+        ]
+
+    root = HSplit(
+        [
+            Window(height=1, content=FormattedTextControl(text=lambda: [("class:title", message)])),
+            picker.text_window,
+            picker.list_window,
+            Window(height=1, content=FormattedTextControl(text=hint)),
+        ]
+    )
+
+    bindings = KeyBindings()
+    in_list = Condition(lambda: picker.in_list)
+
+    @bindings.add("enter", eager=True)
+    def _enter(event) -> None:
+        if picker.in_list:
+            picker.activate(event)
+        else:
+            picker.accept(event)
+        event.app.invalidate()
+
+    @bindings.add("up", filter=in_list)
+    def _up(event) -> None:
+        picker.move(-1)
+        event.app.invalidate()
+
+    @bindings.add("down", filter=in_list)
+    def _down(event) -> None:
+        picker.move(1)
+        event.app.invalidate()
+
+    @bindings.add("c-b", eager=True)
+    def _browse(event) -> None:
+        picker.toggle_focus(event)
+
+    @bindings.add("escape", eager=True)
     def _cancel(event) -> None:
         event.app.exit()
 
-    return _run_picker(browser, bindings)
+    _install_quit_binding(bindings)
+
+    application = Application(
+        layout=Layout(root, focused_element=picker.text_window),
+        key_bindings=bindings,
+        full_screen=False,
+        erase_when_done=True,
+        style=STYLE,
+        mouse_support=False,
+    )
+    application.ttimeoutlen = ESCAPE_TIMEOUT
+    application.timeoutlen = ESCAPE_TIMEOUT
+    application.run()
+    return picker.result
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +779,13 @@ class TUIApp:
         )
 
     # -- filter editing ----------------------------------------------------
-    def _edit_list(self, title: str, current: List[str], validator: Optional[Validator] = None) -> List[str]:
+    def _edit_list(
+        self,
+        title: str,
+        current: List[str],
+        validator: Optional[Validator] = None,
+        path_mode: bool = False,
+    ) -> List[str]:
         self.console.print(f"[bold]{title}[/bold] — current entries: {len(current)}")
         for item in current:
             self.console.print(f"  • {item}")
@@ -547,9 +795,14 @@ class TUIApp:
         else:
             result = []
         while True:
-            value = ask_text("Add an entry (blank to finish): ", validator=validator)
-            if not value:
-                break
+            if path_mode:
+                value = ask_path("Add an entry (blank to finish): ", default="", must_exist=False, must_be_dir=True)
+                if value is None:
+                    break
+            else:
+                value = ask_text("Add an entry (blank to finish): ", validator=validator)
+                if not value:
+                    break
             result.append(value)
         return result
 
@@ -586,11 +839,11 @@ class TUIApp:
                 )
             elif choice == 3:
                 self.config.include_dirs = self._edit_list(
-                    "Include directories (relative to root)", list(self.config.include_dirs)
+                    "Include directories (relative to root)", list(self.config.include_dirs), path_mode=True
                 )
             elif choice == 4:
                 self.config.exclude_dirs = self._edit_list(
-                    "Exclude directories (relative to root)", list(self.config.exclude_dirs)
+                    "Exclude directories (relative to root)", list(self.config.exclude_dirs), path_mode=True
                 )
             elif choice == 5:
                 self.config.case_sensitive_regex = not self.config.case_sensitive_regex
@@ -688,19 +941,19 @@ class TUIApp:
 
         if self._auto_output_path:
             self.output_path = default_output_name()
-        offered = self.output_path
+        offered = os.path.abspath(self.output_path)
         accepted_default = False
 
         # Keep asking until we have a name that is either new or explicitly
-        # approved for overwrite.  Esc / blank input cancels the whole save.
+        # approved for overwrite.  Esc cancels the whole save.
         while True:
-            try:
-                path = ask_text("Save compiled output to: ", default=offered)
-            except (EOFError, KeyboardInterrupt):
+            path = ask_path(
+                "Save compiled output to: ",
+                default=offered,
+                must_exist=False,
+            )
+            if path is None:
                 self.console.print("[yellow]Save cancelled.[/yellow]")
-                return
-            if not path:
-                self.console.print("[yellow]Save cancelled (no filename).[/yellow]")
                 return
 
             accepted_default = path == offered
@@ -737,23 +990,28 @@ class TUIApp:
             self.output_path = default_output_name()
 
     def change_output_path(self) -> None:
-        try:
-            path = ask_text("Output file path: ", default=self.output_path)
-        except (EOFError, KeyboardInterrupt):
-            return
-        if path:
+        path = ask_path(
+            "Output file path: ",
+            default=self.output_path,
+            must_exist=False,
+        )
+        if path is not None:
             self.output_path = path
             self._auto_output_path = False
 
     # -- main loop ---------------------------------------------------------
     def run(self) -> None:
         self.banner()
-        root = ask_text(
-            "Starting directory (must exist): ",
+        root = ask_path(
+            "Starting directory: ",
             default=self.config.root,
-            validator=DirectoryValidator(),
+            must_exist=True,
+            must_be_dir=True,
         )
-        self.config.root = os.path.abspath(os.path.expanduser(root))
+        if root is None:
+            self.console.print("[yellow]Cancelled.[/yellow]")
+            return
+        self.config.root = root
         self.rescan()
 
         while True:
@@ -775,13 +1033,15 @@ class TUIApp:
                 self.console.print("[cyan]Goodbye.[/cyan]")
                 break
             if choice == 0:
-                root = ask_text(
+                root = ask_path(
                     "Starting directory: ",
                     default=self.config.root,
-                    validator=DirectoryValidator(),
+                    must_exist=True,
+                    must_be_dir=True,
                 )
-                self.config.root = os.path.abspath(os.path.expanduser(root))
-                self.rescan()
+                if root is not None:
+                    self.config.root = root
+                    self.rescan()
             elif choice == 1:
                 self.configure_filters()
                 self.rescan()

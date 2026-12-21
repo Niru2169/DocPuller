@@ -127,18 +127,18 @@ class TUIStateTests(unittest.TestCase):
 
         responses = iter([str(existing), str(chosen)])
         decisions: list = []
-        fake_ask = lambda message, **kwargs: next(responses)
+        fake_path = lambda message, **kwargs: next(responses)
 
         def fake_choose(title, options, **kwargs):
             decisions.append((title, kwargs.get("default")))
             return 0  # "No - choose a different name"
 
-        original_ask, original_choose = tui.ask_text, tui.choose
-        tui.ask_text, tui.choose = fake_ask, fake_choose
+        original_path, original_choose = tui.ask_path, tui.choose
+        tui.ask_path, tui.choose = fake_path, fake_choose
         try:
             app.compile_output()
         finally:
-            tui.ask_text, tui.choose = original_ask, original_choose
+            tui.ask_path, tui.choose = original_path, original_choose
 
         self.assertEqual(decisions[0][1], 0)
         self.assertEqual(existing.read_text(encoding="utf-8"), "KEEP")
@@ -155,13 +155,13 @@ class TUIStateTests(unittest.TestCase):
         app.entries = self.entries
         app.model.select_all(self.entries)
 
-        original_ask, original_choose = tui.ask_text, tui.choose
-        tui.ask_text = lambda message, **kwargs: str(existing)
+        original_path, original_choose = tui.ask_path, tui.choose
+        tui.ask_path = lambda message, **kwargs: str(existing)
         tui.choose = lambda title, options, **kwargs: 1  # "Yes - overwrite"
         try:
             app.compile_output()
         finally:
-            tui.ask_text, tui.choose = original_ask, original_choose
+            tui.ask_path, tui.choose = original_path, original_choose
 
         self.assertNotEqual(existing.read_text(encoding="utf-8"), "OLD")
         self.assertEqual(app.output_path, str(existing))
