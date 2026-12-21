@@ -109,9 +109,11 @@ def ask_text(
 ) -> str:
     """Prompt for a single line of text with optional validation.
 
-    ``Esc`` cancels the prompt by raising :class:`EOFError`; arrow keys are
-    unaffected because prompt_toolkit consumes their full escape sequences as
-    single keypresses before this binding can fire.
+    ``Esc`` cancels the prompt: the application exits cleanly with
+    ``EOFError`` and this function returns an empty string, so callers simply
+    treat a blank result as "cancelled" and stay in the previous menu instead
+    of the whole program quitting.  Arrow keys are unaffected because
+    prompt_toolkit consumes their full escape sequences as single keypresses.
     """
     bindings = KeyBindings()
 
@@ -124,14 +126,18 @@ def ask_text(
 
     _install_quit_binding(bindings)
 
-    return prompt(
-        message,
-        default=default,
-        validator=validator,
-        validate_while_typing=False,
-        key_bindings=bindings,
-        pre_run=_shorten_timeouts,
-    ).strip()
+    try:
+        return prompt(
+            message,
+            default=default,
+            validator=validator,
+            validate_while_typing=False,
+            key_bindings=bindings,
+            pre_run=_shorten_timeouts,
+        ).strip()
+    except EOFError:
+        # Esc: cancel the prompt, not the program.
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -178,8 +184,10 @@ def _run_picker(picker, key_bindings: KeyBindings):
     )
     application.ttimeoutlen = ESCAPE_TIMEOUT
     application.timeoutlen = ESCAPE_TIMEOUT
-    application.run()
-    return picker.result
+    result = application.run()
+    # Menus/check-lists set picker.result and exit without a result; browse
+    # exits with the result directly.  Support both.
+    return result if result is not None else picker.result
 
 
 def _refresh(event, picker) -> None:
@@ -349,7 +357,6 @@ class _Browser:
             rows.append(
                 ("note", f"… and {len(sorted_files) - self.MAX_VISIBLE} more files (use batch selection)", None)
             )
-        rows.append(("done", "-- Done / apply selection --", None))
 
         self.rows = rows
         self.index = 0 if rows else 0
@@ -363,8 +370,12 @@ class _Browser:
         if self.rows:
             self.index = (self.index + delta) % len(self.rows)
 
-    def activate(self) -> None:
-        """Handle Enter on the current row."""
+    def accept(self) -> None:
+        """Enter: done picking — commit the selection and return."""
+        self.result = set(self.selected)
+
+    def toggle_current(self) -> None:
+        """Space on the current row: toggle files / navigate folders."""
         if not self.rows:
             return
         kind, _label, value = self.rows[self.index]
@@ -379,19 +390,6 @@ class _Browser:
         elif kind == "up":
             self.rel = self.rel.rsplit("/", 1)[0] if "/" in self.rel else ""
             self._rebuild()
-        elif kind == "done":
-            self.result = set(self.selected)
-
-    def toggle_current(self) -> None:
-        """Handle Space on the current row (files are toggled)."""
-        if not self.rows:
-            return
-        kind, _label, value = self.rows[self.index]
-        if kind == "file" and value:
-            if value in self.selected:
-                self.selected.discard(value)
-            else:
-                self.selected.add(value)
 
     def render(self):
         location = os.path.join(self.root, self.rel) if self.rel else self.root
@@ -415,7 +413,7 @@ class _Browser:
         fragments.append(
             (
                 "class:hint",
-                "↑/↓ move  •  Space/Enter toggle file  •  Enter opens folder  •  Enter on Done applies  •  Esc cancel  •  Ctrl-C quit",
+                "↑/↓ move  •  Space toggle file / open folder  •  Enter accept & go back  •  Esc cancel  •  Ctrl-C quit",
             )
         )
         return fragments
@@ -443,16 +441,14 @@ def browse(root: str, entries: Sequence[FileEntry], selected: Set[str]) -> Optio
 
     @bindings.add("enter")
     def _enter(event) -> None:
-        browser.activate()
-        if browser.result is not None:
-            event.app.exit()
-        else:
-            _refresh(event, browser)
+        browser.accept()
+        event.app.exit(result=browser.result)
 
     @bindings.add("escape", eager=True)
     def _cancel(event) -> None:
-        # Esc is cancel everywhere: leave result None so nothing is applied.
-        event.app.exit()
+        # Esc cancels the browser: returns None so the caller keeps the old
+        # selection instead of quitting the program.
+        event.app.exit(result=None)
 
     _install_quit_binding(bindings)
 
@@ -593,6 +589,10 @@ class _PathPrompt:
         event.app.exit(result=result)
 
     def accept(self, event) -> None:
+        if not self.buffer.text.strip():
+            # Blank means cancel, not "enter a path" error.
+            event.app.exit(result=None)
+            return
         self._finish(event, self.buffer.text)
 
     def activate(self, event) -> None:
@@ -708,6 +708,338 @@ def ask_path(
 
 
 # ---------------------------------------------------------------------------
+# Entry editor (directories / regexes) — shared picker
+# ---------------------------------------------------------------------------
+class _EntryEditor:
+    """Edit a list of directory paths or regex patterns in one place.
+
+    Keys (context-sensitive but consistent)::
+
+        Tab            cycle focus: text -> selected -> folders -> text
+        Ctrl-B         jump between the selected list and the folder browser
+        Up / Down      move in the focused list (from the textbox, Up goes to
+                       the selected list and Down returns to the textbox)
+        Space          toggle the highlighted item (remove a selected entry or
+                       add/remove a folder in the browser)
+        Enter          textbox: add the typed value (or finish if blank);
+                       selected list: finish/done; folder browser: open folder
+        Esc            cancel (returns ``None``; changes discarded)
+        Ctrl-C         quit the program
+
+    Directory entries are stored relative to ``root``.  The browser cannot leave
+    the scan root, which keeps the "relative to root" filter semantics intact.
+    """
+
+    MAX_VISIBLE = 300
+
+    def __init__(
+        self,
+        title: str,
+        initial: Sequence[str],
+        kind: str,
+        root: str,
+    ) -> None:
+        self.title = title
+        self.kind = kind  # "dir" or "regex"
+        self.root = os.path.abspath(root)
+        self.items: List[str] = list(initial)
+
+        self.buffer = Buffer()
+        self.focus = "text"  # text | selected | folder
+        self.sel_index = 0
+        self.error = ""
+        self.result: Optional[List[str]] = None
+
+        self.browse_dir = self.root
+        self.folder_index = 0
+        self.folders: List[Tuple[str, str, Optional[str]]] = []  # kind, label, abs path
+        self._rebuild_folders()
+
+        self.text_window: Optional[Window] = None
+        self.selected_window: Optional[Window] = None
+        self.folder_window: Optional[Window] = None
+
+    # -- data --------------------------------------------------------------
+    def _rebuild_folders(self) -> None:
+        folders: List[Tuple[str, str, Optional[str]]] = []
+        parent = os.path.dirname(self.browse_dir)
+        parent_abs = os.path.abspath(parent)
+        if parent != self.browse_dir and (parent_abs == self.root or parent_abs.startswith(self.root + os.sep)):
+            folders.append(("up", "../ (parent)", parent))
+        try:
+            with os.scandir(self.browse_dir) as iterator:
+                directories = []
+                for entry in iterator:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            directories.append((entry.name, entry.path))
+                    except OSError:
+                        continue
+        except OSError as exc:
+            self.error = f"Cannot read {self.browse_dir}: {exc}"
+            directories = []
+        for name, path in sorted(directories, key=lambda item: item[0].lower())[: self.MAX_VISIBLE]:
+            folders.append(("dir", name + "/", path))
+        if len(directories) > self.MAX_VISIBLE:
+            folders.append(("note", f"… and {len(directories) - self.MAX_VISIBLE} more folders", None))
+        self.folders = folders
+        self.folder_index = 0
+
+    def _relative(self, absolute: str) -> Optional[str]:
+        absolute = os.path.abspath(absolute)
+        if not (absolute == self.root or absolute.startswith(self.root + os.sep)):
+            return None
+        return os.path.relpath(absolute, self.root).replace(os.sep, "/")
+
+    def _add(self, value: str) -> bool:
+        value = value.strip()
+        if not value:
+            self.error = "Enter a value."
+            return False
+        if self.kind == "dir":
+            absolute = os.path.abspath(os.path.expanduser(value))
+            if not os.path.isdir(absolute):
+                self.error = "Not a directory."
+                return False
+            relative = self._relative(absolute)
+            if relative is None:
+                self.error = "Path must be inside the scan root."
+                return False
+            value = relative
+        else:
+            try:
+                re.compile(value)
+            except re.error as exc:
+                self.error = f"Invalid regex: {exc}"
+                return False
+        if value in self.items:
+            self.error = "Already in the list."
+            return False
+        self.items.append(value)
+        self.error = ""
+        return True
+
+    def _toggle_selected(self) -> None:
+        if not self.items:
+            return
+        index = min(self.sel_index, len(self.items) - 1)
+        del self.items[index]
+        self.sel_index = min(index, max(0, len(self.items) - 1))
+        self.error = ""
+
+    def _toggle_folder(self) -> None:
+        if not self.folders:
+            return
+        kind, _label, path = self.folders[min(self.folder_index, len(self.folders) - 1)]
+        if not path:
+            return
+        relative = self._relative(path)
+        if relative is None:
+            self.error = "Path must be inside the scan root."
+            return
+        if relative in self.items:
+            self.items.remove(relative)
+        else:
+            self.items.append(relative)
+        self.error = ""
+
+    # -- rendering ---------------------------------------------------------
+    def render_selected(self):
+        fragments = [("class:title", f"{self.title} — selected ({len(self.items)})  •  Space removes\n"), ("", "\n")]
+        if not self.items:
+            fragments.append(("class:hint", "  (nothing selected)\n"))
+        for index, item in enumerate(self.items):
+            active = self.focus == "selected" and index == self.sel_index
+            pointer = "  > " if active else "    "
+            style = "class:selected" if active else ""
+            fragments.append((style, pointer + "[x] " + item + "\n"))
+        fragments.append(("", "\n"))
+        return fragments
+
+    def render_folders(self):
+        fragments = [
+            ("class:title", f"Folders in {self.browse_dir}  •  Space adds/removes  •  Enter opens\n"),
+            ("", "\n"),
+        ]
+        for index, (_kind, label, _path) in enumerate(self.folders):
+            active = self.focus == "folder" and index == self.folder_index
+            pointer = "  > " if active else "    "
+            style = "class:selected" if active else ("class:dir" if _kind == "dir" else "class:hint")
+            fragments.append((style, pointer + "[+] " + label + "\n"))
+        fragments.append(("", "\n"))
+        return fragments
+
+    def render_hint(self):
+        if self.error:
+            return [("class:err", self.error)]
+        if self.focus == "folder":
+            keys = "Up/Down move  •  Space add/remove folder  •  Enter open  •  Tab back  •  Esc close browser"
+        else:
+            keys = "Type to add  •  Tab/Ctrl-B switch  •  Space remove  •  Enter done  •  Esc cancel"
+        return [("class:hint", keys)]
+
+    # -- actions -----------------------------------------------------------
+    def finish(self, event) -> None:
+        self.result = list(self.items)
+        event.app.exit(result=self.result)
+
+    def cancel(self, event) -> None:
+        event.app.exit(result=None)
+
+    def add_from_text(self, event) -> None:
+        if self._add(self.buffer.text):
+            self.buffer.text = ""
+            self.buffer.cursor_position = 0
+        event.app.invalidate()
+
+    def focus_window(self, event, name: str) -> None:
+        self.focus = name
+        window = {"text": self.text_window, "selected": self.selected_window, "folder": self.folder_window}[name]
+        if window is not None:
+            event.app.layout.focus(window)
+        event.app.invalidate()
+
+    def move(self, delta: int) -> None:
+        if self.focus == "folder":
+            if self.folders:
+                self.folder_index = (self.folder_index + delta) % len(self.folders)
+        else:
+            if self.items:
+                self.sel_index = (self.sel_index + delta) % len(self.items)
+        self.error = ""
+
+
+def edit_entries(
+    title: str,
+    initial: Sequence[str],
+    *,
+    kind: str,
+    root: str,
+) -> Optional[List[str]]:
+    """Edit a list of directories (kind="dir") or regexes (kind="regex").
+
+    Returns the new list, or ``None`` if the user cancelled (Esc).
+    """
+    editor = _EntryEditor(title, initial, kind, root)
+
+    text_control = BufferControl(buffer=editor.buffer, focusable=True)
+    editor.text_window = Window(content=text_control, height=1, wrap_lines=False)
+    editor.selected_window = Window(content=FormattedTextControl(text=editor.render_selected, focusable=True))
+    editor.folder_window = Window(content=FormattedTextControl(text=editor.render_folders, focusable=True))
+
+    def build_layout():
+        return HSplit(
+            [
+                editor.text_window,
+                editor.selected_window,
+                editor.folder_window,
+                Window(height=1, content=FormattedTextControl(text=editor.render_hint)),
+            ]
+        )
+
+    root_container = build_layout()
+
+    bindings = KeyBindings()
+    selected_focus = Condition(lambda: editor.focus == "selected")
+    folder_focus = Condition(lambda: editor.focus == "folder")
+    text_focus = Condition(lambda: editor.focus == "text")
+
+    @bindings.add("tab", eager=True)
+    def _tab(event) -> None:
+        order = ["text", "selected", "folder"] if editor.kind == "dir" else ["text", "selected"]
+        current = order.index(editor.focus) if editor.focus in order else 0
+        editor.focus_window(event, order[(current + 1) % len(order)])
+
+    @bindings.add("c-b", eager=True)
+    def _ctrl_b(event) -> None:
+        if editor.kind == "dir" and editor.focus != "folder":
+            editor.focus_window(event, "folder")
+        else:
+            editor.focus_window(event, "text")
+
+    @bindings.add("enter", eager=True)
+    def _enter(event) -> None:
+        if editor.focus == "folder":
+            if not editor.folders:
+                event.app.invalidate()
+                return
+            _kind, _label, path = editor.folders[min(editor.folder_index, len(editor.folders) - 1)]
+            if path:
+                editor.browse_dir = path
+                editor.error = ""
+                editor._rebuild_folders()
+        elif editor.focus == "text":
+            if editor.buffer.text.strip():
+                editor.add_from_text(event)
+                if editor.focus == "text":
+                    editor.focus_window(event, "text")
+            else:
+                editor.finish(event)
+        else:  # selected list
+            editor.finish(event)
+        event.app.invalidate()
+
+    @bindings.add("space", filter=~text_focus)
+    def _space(event) -> None:
+        if editor.focus == "folder":
+            editor._toggle_folder()
+        else:
+            editor._toggle_selected()
+        event.app.invalidate()
+
+    @bindings.add("up", filter=~text_focus)
+    def _up(event) -> None:
+        editor.move(-1)
+        event.app.invalidate()
+
+    @bindings.add("down", filter=~text_focus)
+    def _down(event) -> None:
+        editor.move(1)
+        event.app.invalidate()
+
+    @bindings.add("up", filter=text_focus)
+    def _up_text(event) -> None:
+        editor.focus = "selected"
+        editor.sel_index = max(0, len(editor.items) - 1)
+        window = editor.selected_window
+        if window is not None:
+            event.app.layout.focus(window)
+        event.app.invalidate()
+
+    @bindings.add("down", filter=text_focus)
+    def _down_text(event) -> None:
+        editor.focus_window(event, "text")
+
+    @bindings.add("escape", eager=True)
+    def _escape(event) -> None:
+        # In the folder browser Esc just closes the browser; elsewhere it
+        # cancels the whole edit (returns None) so the caller stays put.
+        if editor.focus == "folder":
+            editor.focus = "selected"
+            window = editor.selected_window
+            if window is not None:
+                event.app.layout.focus(window)
+            event.app.invalidate()
+        else:
+            editor.cancel(event)
+
+    _install_quit_binding(bindings)
+
+    application = Application(
+        layout=Layout(root_container, focused_element=editor.text_window),
+        key_bindings=bindings,
+        full_screen=False,
+        erase_when_done=True,
+        style=STYLE,
+        mouse_support=False,
+    )
+    application.ttimeoutlen = ESCAPE_TIMEOUT
+    application.timeoutlen = ESCAPE_TIMEOUT
+    application.run()
+    return editor.result
+
+
+# ---------------------------------------------------------------------------
 # Application
 # ---------------------------------------------------------------------------
 class TUIApp:
@@ -779,32 +1111,9 @@ class TUIApp:
         )
 
     # -- filter editing ----------------------------------------------------
-    def _edit_list(
-        self,
-        title: str,
-        current: List[str],
-        validator: Optional[Validator] = None,
-        path_mode: bool = False,
-    ) -> List[str]:
-        self.console.print(f"[bold]{title}[/bold] — current entries: {len(current)}")
-        for item in current:
-            self.console.print(f"  • {item}")
-        if current:
-            replace = choose("Replace the current list?", ["Keep and append", "Replace from scratch"])
-            result: List[str] = [] if replace == 1 else list(current)
-        else:
-            result = []
-        while True:
-            if path_mode:
-                value = ask_path("Add an entry (blank to finish): ", default="", must_exist=False, must_be_dir=True)
-                if value is None:
-                    break
-            else:
-                value = ask_text("Add an entry (blank to finish): ", validator=validator)
-                if not value:
-                    break
-            result.append(value)
-        return result
+    def _edit_entries(self, title: str, current: List[str], kind: str) -> Optional[List[str]]:
+        """Shared picker for directory lists and regex lists. ``None`` = cancelled."""
+        return edit_entries(title, current, kind=kind, root=self.config.root)
 
     def configure_filters(self) -> None:
         while True:
@@ -830,21 +1139,25 @@ class TUIApp:
                     part for part in re.split(r"[,\s]+", value) if part.strip()
                 }
             elif choice == 1:
-                self.config.include_patterns = self._edit_list(
-                    "Include path regexes", list(self.config.include_patterns), RegexValidator()
-                )
+                updated = self._edit_entries("Include path regexes", list(self.config.include_patterns), "regex")
+                if updated is not None:
+                    self.config.include_patterns = updated
             elif choice == 2:
-                self.config.exclude_patterns = self._edit_list(
-                    "Exclude path regexes", list(self.config.exclude_patterns), RegexValidator()
-                )
+                updated = self._edit_entries("Exclude path regexes", list(self.config.exclude_patterns), "regex")
+                if updated is not None:
+                    self.config.exclude_patterns = updated
             elif choice == 3:
-                self.config.include_dirs = self._edit_list(
-                    "Include directories (relative to root)", list(self.config.include_dirs), path_mode=True
+                updated = self._edit_entries(
+                    "Include directories (relative to root)", list(self.config.include_dirs), "dir"
                 )
+                if updated is not None:
+                    self.config.include_dirs = updated
             elif choice == 4:
-                self.config.exclude_dirs = self._edit_list(
-                    "Exclude directories (relative to root)", list(self.config.exclude_dirs), path_mode=True
+                updated = self._edit_entries(
+                    "Exclude directories (relative to root)", list(self.config.exclude_dirs), "dir"
                 )
+                if updated is not None:
+                    self.config.exclude_dirs = updated
             elif choice == 5:
                 self.config.case_sensitive_regex = not self.config.case_sensitive_regex
             elif choice == 6:
@@ -859,11 +1172,13 @@ class TUIApp:
             self.console.print("[yellow]No candidates to browse. Adjust filters or rescan.[/yellow]")
             return
         result = browse(self.config.root, self.entries, self.model.paths)
-        if result is not None:
-            self.model.clear()
-            for path in result:
-                self.model.select(path)
-            self.console.print(f"[green]{len(self.model)} file(s) selected.[/green]")
+        if result is None:
+            self.console.print("[yellow]Browse cancelled — selection unchanged.[/yellow]")
+            return
+        self.model.clear()
+        for path in result:
+            self.model.select(path)
+        self.console.print(f"[green]{len(self.model)} file(s) selected.[/green]")
 
     def batch_select(self) -> None:
         while True:

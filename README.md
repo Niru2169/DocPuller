@@ -77,12 +77,24 @@ Quit
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` | Move through a menu or file list (cyclically) |
-| `Enter` | Select an item; open a folder in the browser; apply a list |
-| `Space` | Toggle a file in a checklist / browser |
-| `Esc` | Cancel the current picker / text prompt (never commits) |
+| `↑` / `↓` | Move through a menu or list (cyclically) |
+| `Enter` | Accept/done: commit the highlighted choice and go back |
+| `Space` | Toggle / select the highlighted item (file, folder, or list entry) |
+| `Tab` / `Ctrl-B` | Switch focus in the path picker and the entry editor |
+| `Esc` | Cancel the current picker or prompt and return to the previous menu (never commits; never quits) |
 | `a` / `n` | In a checklist: select all / select none |
 | `Ctrl-C` | Quit the whole program |
+
+#### Entry editor (include/exclude directories & regexes)
+
+The same editor is used for **include/exclude directories** and **include/exclude
+path regexes**. Type a value in the textbox (or press `Ctrl-B` to browse the
+filesystem for a directory) and press `Enter` to add it; `Enter` on the empty
+textbox or on the selected list finishes. `Space` removes a highlighted entry
+or adds/removes the highlighted folder in the browser. `Esc` cancels without
+changing anything. Blank input **finishes** the list instead of raising an error.
+Directory entries are stored relative to the scan root; the browser cannot leave
+that root.
 
 When you choose **Compile**, the program asks for the filename before saving.
 The default is timestamped, e.g. `compiled_output_20261221_153012.txt`, in the

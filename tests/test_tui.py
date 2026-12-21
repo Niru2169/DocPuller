@@ -171,16 +171,16 @@ class TUIStateTests(unittest.TestCase):
         kinds = [row[0] for row in browser.rows]
         self.assertIn("dir", kinds)
         self.assertIn("file", kinds)
-        self.assertEqual(kinds[-1], "done")
+        self.assertNotIn("done", kinds)
         labels = [row[1] for row in browser.rows]
         self.assertTrue(any(label.startswith("a.md") for label in labels))
         self.assertIn("docs/", labels)
+        self.assertNotIn("done", [row[0] for row in browser.rows])
 
     def test_browser_navigation_and_selection(self) -> None:
         browser = _Browser(self.root, self.entries, set())
         docs_index = next(i for i, row in enumerate(browser.rows) if row[1] == "docs/")
-        browser.index = docs_index
-        browser.activate()
+        browser.toggle_current()  # Space opens a folder
         self.assertEqual(browser.rel, "docs")
         labels = [row[1] for row in browser.rows]
         self.assertTrue(any(label.startswith("b.txt") for label in labels))
@@ -189,20 +189,25 @@ class TUIStateTests(unittest.TestCase):
 
         file_index = next(i for i, row in enumerate(browser.rows) if row[1].startswith("b.txt"))
         browser.index = file_index
-        browser.activate()
+        browser.toggle_current()  # Space toggles a file
         self.assertEqual(len(browser.selected), 1)
-        browser.activate()
+        browser.toggle_current()
         self.assertEqual(len(browser.selected), 0)
 
         up_index = next(i for i, row in enumerate(browser.rows) if row[0] == "up")
         browser.index = up_index
-        browser.activate()
+        browser.toggle_current()  # Space goes up
         self.assertEqual(browser.rel, "")
 
-        done_index = next(i for i, row in enumerate(browser.rows) if row[0] == "done")
-        browser.index = done_index
-        browser.activate()
-        self.assertEqual(browser.result, set())
+        # Re-enter docs, toggle b.txt, then accept with Enter.
+        docs_index = next(i for i, row in enumerate(browser.rows) if row[1] == "docs/")
+        browser.index = docs_index
+        browser.toggle_current()
+        file_index = next(i for i, row in enumerate(browser.rows) if row[1].startswith("b.txt"))
+        browser.index = file_index
+        browser.toggle_current()
+        browser.accept()  # Enter accepts and commits
+        self.assertEqual(browser.result, {str(Path(self.root) / "docs" / "b.txt")})
 
     def test_browser_caps_large_directories(self) -> None:
         many = Path(self.root) / "many"
@@ -213,7 +218,7 @@ class TUIStateTests(unittest.TestCase):
         ]
         browser = _Browser(self.root, entries, set())
         browser.index = next(i for i, row in enumerate(browser.rows) if row[1] == "many/")
-        browser.activate()
+        browser.toggle_current()
         file_rows = [row for row in browser.rows if row[0] == "file"]
         note_rows = [row for row in browser.rows if row[0] == "note"]
         self.assertLessEqual(len(file_rows), _Browser.MAX_VISIBLE)
@@ -224,6 +229,70 @@ class TUIStateTests(unittest.TestCase):
         browser = _Browser(self.root, self.entries, original)
         browser.selected.add("another/path.md")
         self.assertEqual(original, {"some/path.md"})
+
+
+    def test_entry_edit_directories_relative_and_toggle(self) -> None:
+        from docpuller.tui import _EntryEditor
+
+        editor = _EntryEditor("Include dirs", [], "dir", self.root)
+        # Add an absolute directory -> stored relative to root.
+        self.assertTrue(editor._add(str(Path(self.root) / "docs")))
+        self.assertEqual(editor.items, ["docs"])
+        # Duplicate is rejected.
+        self.assertFalse(editor._add(str(Path(self.root) / "docs")))
+        # Path outside root is rejected.
+        outside = Path(self.root).parent / "outside_dir"
+        outside.mkdir(exist_ok=True)
+        self.assertFalse(editor._add(str(outside)))
+        # Toggling a folder adds it; toggling again removes it.
+        editor.browse_dir = str(Path(self.root) / "docs")
+        editor._rebuild_folders()
+        editor.folder_index = next(
+            i for i, (_kind, label, _path) in enumerate(editor.folders) if label == "sub/"
+        )
+        editor._toggle_folder()
+        self.assertIn("docs/sub", editor.items)
+        editor._toggle_folder()
+        self.assertNotIn("docs/sub", editor.items)
+
+    def test_entry_edit_regex_validation(self) -> None:
+        from docpuller.tui import _EntryEditor
+
+        editor = _EntryEditor("Regexes", [], "regex", self.root)
+        self.assertTrue(editor._add(r"docs/.*\.md$"))
+        self.assertEqual(editor.items, [r"docs/.*\.md$"])
+        self.assertFalse(editor._add("("))  # invalid regex
+        self.assertEqual(editor.items, [r"docs/.*\.md$"])
+
+    def test_entry_edit_blank_add_rejected(self) -> None:
+        from docpuller.tui import _EntryEditor
+
+        editor = _EntryEditor("Include dirs", ["docs"], "dir", self.root)
+        self.assertFalse(editor._add("   "))
+        self.assertEqual(editor.items, ["docs"])
+
+    def test_entry_edit_remove_selected(self) -> None:
+        from docpuller.tui import _EntryEditor
+
+        editor = _EntryEditor("Exclude dirs", ["docs", "temp"], "dir", self.root)
+        editor.sel_index = 0
+        editor._toggle_selected()
+        self.assertEqual(editor.items, ["temp"])
+
+    def test_ask_path_blank_cancels(self) -> None:
+        from types import SimpleNamespace
+
+        from docpuller.tui import _PathPrompt
+
+        picker = _PathPrompt("", must_exist=True, must_be_dir=False, relative_to=None, start_dir=None)
+        picker.buffer.text = "   "
+        exited = {}
+
+        def fake_exit(result=None):
+            exited["result"] = result
+
+        picker.accept(SimpleNamespace(app=SimpleNamespace(exit=fake_exit)))
+        self.assertIsNone(exited.get("result"))
 
 
 if __name__ == "__main__":
