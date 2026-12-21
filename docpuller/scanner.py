@@ -15,7 +15,13 @@ from typing import Callable, Iterator, List, Optional
 from .filters import FilterEngine
 from .models import FileEntry, ScanConfig
 
-__all__ = ["FileScanner", "ScanStats", "ScanResult"]
+__all__ = ["FileScanner", "ScanStats", "ScanResult", "INDEX_DB_FILENAMES"]
+
+# Files created by the semantic indexer (SQLite + WAL/SHM sidecars) must never
+# be treated as source files, even if a user passes --extensions .db.
+INDEX_DB_FILENAMES = frozenset(
+    {".docpuller_index.db", ".docpuller_index.db-wal", ".docpuller_index.db-shm"}
+)
 
 
 @dataclass
@@ -88,6 +94,10 @@ class FileScanner:
             dirnames[:] = kept_dirs
 
             for filename in filenames:
+                if filename in INDEX_DB_FILENAMES:
+                    # Never index the semantic index itself or its WAL/SHM
+                    # sidecars, even if --extensions includes .db.
+                    continue
                 self.stats.files_examined += 1
                 full_path = os.path.join(dirpath, filename)
                 if os.path.islink(full_path) and not self.config.follow_symlinks:

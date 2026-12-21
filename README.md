@@ -118,6 +118,60 @@ an existing file unless you explicitly pass `--force`.
 
 Run `python main.py --help` for the full option list.
 
+### Semantic / topic-based selection
+
+Describe a feature, bug, or topic and DocPuller ranks the most relevant files
+(hybrid lexical + vector, weighted RRF) for pasting into chat AI tools.
+
+Install the optional extras (pulls in `numpy` and `fastembed`; the core works
+without them in lexical-only mode):
+
+```powershell
+python -m pip install -r requirements-semantic.txt
+```
+
+Index data is stored in `<root>/.docpuller_index.db` (SQLite + WAL). Add it to
+`.gitignore` (already done in this repo). The index is incremental: unchanged
+files are skipped, modified files are re-indexed, and files deleted from disk
+are pruned.
+
+Backends (`--semantic-backend`):
+
+- `auto` (default): fastembed if installed, else llama.cpp if `--embed-url` is
+  given, else lexical-only (with a clear warning).
+- `fastembed`: `BAAI/bge-small-en-v1.5` by default (`--embed-model`, e.g.
+  `jinaai/jina-embeddings-v2-base-code` for code-heavy repos).
+- `llamacpp`: any OpenAI-compatible `/v1/embeddings` endpoint (`--embed-url`).
+- `lexical`: FTS5/BM25 only.
+
+CLI example:
+
+```powershell
+python main.py --compile-all --root .\docs --query "retry logic with backoff" `
+    --semantic-backend lexical --output ranked.txt
+```
+
+Useful flags: `--top-k`, `--expand-imports`, `--expand-query`, `--rerank`,
+`--summarize`, `--llm-url`, `--llm-model`.
+
+Opt-in `llama.cpp` SLM features (never automatic): point `--llm-url` at a
+`llama-server` for summaries, query expansion, and top-K reranking.
+
+```powershell
+# terminal 1: embeddings + chat on one server
+llama-server -m models/qwen2.5-1.5b-instruct-q4_k_m.gguf --embeddings --port 8080
+
+# terminal 2: DocPuller with summarization + semantic query
+python main.py --compile-all --root .\docs --query "auth token refresh" `
+    --semantic-backend llamacpp --embed-url http://127.0.0.1:8080 `
+    --llm-url http://127.0.0.1:8080 --llm-model llama3.2 --summarize
+```
+
+In the TUI, use **Batch selection → Select by topic / query** to review ranked
+results in a checklist (prechecked at the 45% threshold), and
+**Build / refresh SLM summaries (optional)** to cache summaries keyed by
+content hash + model.
+
 ---
 
 ## Output format
@@ -149,7 +203,9 @@ heading base with `Compiler(base_dir=...)`.
 | `docpuller/models.py` | `FileEntry`, `ScanConfig`, `SelectionModel` (pure data / selection logic) |
 | `docpuller/filters.py` | `FilterEngine` — compiled extension, regex and directory rules |
 | `docpuller/scanner.py` | `FileScanner` — lazy `os.walk` traversal with pruning and error collection |
-| `docpuller/textio.py` | `TextReader` — BOM/encoding detection and chunked decoding; `human_size` |
+| `docpuller/textio.py` | `TextReader` — BOM/encoding detection and chunked decoding; `human_size`, `estimate_tokens` |
+| `docpuller/symbols.py` | Pure-stdlib symbol/import/heading extraction and local-import resolution |
+| `docpuller/semantic.py` | SQLite+FTS5 index, pluggable embedders, weighted RRF retrieval (no TUI imports) |
 | `docpuller/preview.py` | `FilePreviewer` — bounded previews |
 | `docpuller/compiler.py` | `Compiler` — streaming writer for `compiled_output.txt` |
 | `docpuller/tui.py` | Pickers, directory browser and the `TUIApp` main loop |

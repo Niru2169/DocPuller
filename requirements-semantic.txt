@@ -1,0 +1,4 @@
+# Optional dependencies for semantic / topic-based retrieval.
+# Core DocPuller runs with requirements.txt only (lexical FTS5 mode).
+numpy>=1.26
+fastembed>=0.4

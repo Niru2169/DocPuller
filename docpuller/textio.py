@@ -11,7 +11,14 @@ from __future__ import annotations
 import codecs
 from typing import Iterator, Optional, Sequence
 
-__all__ = ["TextReader", "human_size"]
+__all__ = ["TextReader", "human_size", "estimate_tokens"]
+
+
+def estimate_tokens(num_bytes: int) -> int:
+    """Approximate token count (~4 bytes per token) for chat-AI context budgeting."""
+    if num_bytes <= 0:
+        return 0
+    return max(1, num_bytes // 4)
 
 DEFAULT_CHUNK_SIZE = 64 * 1024
 DEFAULT_PROBE_SIZE = 64 * 1024

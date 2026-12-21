@@ -146,6 +146,17 @@ class CoreTests(unittest.TestCase):
             exclude_dir=["out"],
             compile_all=True,
             force=False,
+            query=None,
+            top_k=20,
+            semantic_backend="lexical",
+            embed_model="BAAI/bge-small-en-v1.5",
+            embed_url=None,
+            llm_url=None,
+            llm_model=None,
+            expand_imports=False,
+            expand_query=False,
+            rerank=False,
+            summarize=False,
         )
         self.assertEqual(main.run_cli(namespace), 2)
         self.assertEqual(output.read_text(encoding="utf-8"), "OLD")
@@ -153,6 +164,51 @@ class CoreTests(unittest.TestCase):
         namespace.force = True
         self.assertEqual(main.run_cli(namespace), 0)
         self.assertNotEqual(output.read_text(encoding="utf-8"), "OLD")
+
+    def test_cli_query_lexical_selects_ranked_matches(self) -> None:
+        import argparse
+        import contextlib
+        import io
+
+        import main
+
+        output = self.root / "query_out.txt"
+        namespace = argparse.Namespace(
+            root=str(self.root),
+            output=str(output),
+            extensions=[".md", ".txt"],
+            include_pattern=[],
+            exclude_pattern=[],
+            include_dir=[],
+            exclude_dir=[],
+            compile_all=True,
+            force=True,
+            query="Hello markdown",
+            top_k=20,
+            semantic_backend="lexical",
+            embed_model="BAAI/bge-small-en-v1.5",
+            embed_url=None,
+            llm_url=None,
+            llm_model=None,
+            expand_imports=False,
+            expand_query=False,
+            rerank=False,
+            summarize=False,
+        )
+        buffer = io.StringIO()
+        original_cwd = os.getcwd()
+        os.chdir(str(self.root))  # make compiled headings relative to the root
+        try:
+            with contextlib.redirect_stdout(buffer):
+                code = main.run_cli(namespace)
+        finally:
+            os.chdir(original_cwd)
+        self.assertEqual(code, 0)
+        text = output.read_text(encoding="utf-8")
+        self.assertIn("[docs/a.md]", text)
+        self.assertIn("estimated tokens", buffer.getvalue())
+        # Only matching files should be compiled, not ignored.py.
+        self.assertNotIn("[ignored.py]", text)
 
     def test_compiler_heading_is_relative_path(self) -> None:
         # An explicit base dir makes the expectation deterministic: headings

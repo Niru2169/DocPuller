@@ -38,7 +38,8 @@ from .compiler import Compiler
 from .models import FileEntry, ScanConfig, SelectionModel
 from .preview import FilePreviewer, Preview
 from .scanner import FileScanner
-from .textio import TextReader, human_size
+from .semantic import SemanticConfig, SemanticRetriever
+from .textio import TextReader, estimate_tokens, human_size
 from .utils import default_output_name
 
 __all__ = ["TUIApp", "choose", "checklist", "browse", "ask_path"]
@@ -1059,6 +1060,8 @@ class TUIApp:
         self.reader = TextReader()
         self.previewer = FilePreviewer(self.reader)
         self.compiler = Compiler(self.reader)
+        self.semantic_config = SemanticConfig()
+        self._retriever = None  # Lazy SemanticRetriever, bound on first use.
 
     # -- display helpers ---------------------------------------------------
     def banner(self) -> None:
@@ -1082,6 +1085,8 @@ class TUIApp:
         table.add_row("Exclude dirs", str(len(self.config.exclude_dirs)))
         table.add_row("Candidates", str(len(self.entries)) + (" (truncated)" if self.truncated else ""))
         table.add_row("Selected", str(len(self.model)))
+        total_tokens = sum(estimate_tokens(entry.size) for entry in self.entries if entry.path in self.model.paths)
+        table.add_row("Selected est. tokens", f"~{total_tokens:,}")
         table.add_row("Output", escape(self.output_path))
         table.add_row("Heading base", escape(os.getcwd()))
         if self.stats:
@@ -1191,10 +1196,12 @@ class TUIApp:
                     "Select by extension",
                     "Select by path regex",
                     "Deselect by path regex",
+                    "Select by topic / query",
+                    "Build / refresh SLM summaries (optional)",
                     f"Back ({len(self.model)} selected)",
                 ],
             )
-            if choice is None or choice == 6:
+            if choice is None or choice == 8:
                 break
             if choice == 0:
                 self.model.select_all(self.entries)
@@ -1213,6 +1220,192 @@ class TUIApp:
                 method = self.model.select_by_pattern if choice == 4 else self.model.deselect_by_pattern
                 count = method(self.entries, pattern)
                 self.console.print(f"[green]Affected {count} file(s).[/green]")
+            elif choice == 6:
+                self.select_by_topic()
+            elif choice == 7:
+                self.build_summaries()
+
+    def _get_retriever(self) -> SemanticRetriever:
+        if self._retriever is None:
+            self.semantic_config.db_path = self.semantic_config.db_path or os.path.join(
+                self.config.root, ".docpuller_index.db"
+            )
+            self._retriever = SemanticRetriever(self.semantic_config, reader=self.reader)
+        return self._retriever
+
+    def select_by_topic(self) -> None:
+        """Rank files by a natural-language topic/query and review them."""
+        if not self.entries:
+            self.console.print("[yellow]No candidates to search. Adjust filters or rescan.[/yellow]")
+            return
+
+        query = ask_text("Describe files to select (feature/bug/topic): ")
+        if not query:
+            self.console.print("[yellow]Cancelled.[/yellow]")
+            return
+
+        default_top_k = str(self.semantic_config.top_k)
+        top_k_text = ""
+        while not top_k_text:
+            top_k_text = ask_text("How many top files to review? ", default=default_top_k)
+            if not top_k_text:
+                top_k_text = default_top_k
+            try:
+                top_k = int(top_k_text)
+                if top_k <= 0:
+                    raise ValueError
+            except ValueError:
+                self.console.print("[yellow]Please enter a positive integer.[/yellow]")
+                top_k_text = ""
+
+        include_imports = False
+        if self.semantic_config.expand_imports or self.semantic_config.llm_url:
+            include_imports = (
+                choose(
+                    "Include 1-hop local imports?",
+                    ["Yes", "No"],
+                    hints="Enter choose  •  Esc cancel  •  Ctrl-C quit",
+                )
+                == 0
+            )
+
+        use_expansion = False
+        use_rerank = False
+        if self.semantic_config.llm_url and self.semantic_config.llm_model:
+            use_expansion = (
+                choose(
+                    "Expand query with the local LLM?",
+                    ["Yes", "No"],
+                    hints="Enter choose  •  Esc cancel  •  Ctrl-C quit",
+                )
+                == 0
+            )
+            use_rerank = (
+                choose(
+                    "Re-rank top candidates with the local LLM?",
+                    ["Yes", "No"],
+                    hints="Enter choose  •  Esc cancel  •  Ctrl-C quit",
+                )
+                == 0
+            )
+
+        self.semantic_config.expand_imports = include_imports
+        self.semantic_config.expand_query = use_expansion
+        self.semantic_config.rerank = use_rerank
+        self.semantic_config.top_k = top_k
+
+        self.console.print("[dim]Building/refreshing index (this may take a moment on first run)…[/dim]")
+        try:
+            retriever = self._get_retriever()
+            build_stats = retriever.build_or_update(self.entries)
+            if build_stats.errors:
+                self.console.print(f"[yellow]{len(build_stats.errors)} index error(s) skipped.[/yellow]")
+            if build_stats.backend_used == "lexical":
+                self.console.print(
+                    "[yellow]Semantic embeddings unavailable — falling back to lexical (FTS5) search.[/yellow]"
+                )
+            else:
+                self.console.print(f"[dim]Index ready (backend: {build_stats.backend_used}).[/dim]")
+
+            hits, search_stats = retriever.search(
+                query,
+                self.entries,
+                top_k=top_k,
+                expand_imports=include_imports,
+                expand_query=use_expansion,
+                rerank=use_rerank,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface but do not crash the app
+            self.console.print(f"[red]Semantic search failed: {exc}[/red]")
+            return
+
+        if not hits:
+            self.console.print("[yellow]No matching files found.[/yellow]")
+            return
+
+        threshold = self.semantic_config.threshold_norm
+        labels: List[str] = []
+        prechecked: List[int] = []
+        for index, hit in enumerate(hits):
+            tag = "[dep] " if hit.is_dependency else ""
+            label = (
+                f"{hit.score_norm * 100:4.0f}%  {tag}{hit.entry.rel_path}  "
+                f"({human_size(hit.entry.size)}, ~{estimate_tokens(hit.entry.size):,} tok)"
+            )
+            labels.append(label)
+            if hit.score_norm >= threshold:
+                prechecked.append(index)
+
+        self.console.print(
+            f"[dim]Ranked {len(hits)} file(s); {len(prechecked)} at/above {threshold:.0%} threshold.[/dim]"
+        )
+        checked = checklist("Select files by semantic relevance", labels, prechecked)
+        if checked is None:
+            self.console.print("[yellow]Selection cancelled.[/yellow]")
+            return
+
+        selected_hits = [hits[index] for index in sorted(checked) if index < len(hits)]
+        if not selected_hits:
+            self.console.print("[yellow]Nothing selected.[/yellow]")
+            return
+
+        if self.model:
+            apply_choice = choose(
+                "Apply semantic matches:",
+                ["Add to current selection", "Replace current selection"],
+                hints="Enter choose (default: Add)  •  Esc cancel",
+            )
+            if apply_choice is None:
+                self.console.print("[yellow]Cancelled.[/yellow]")
+                return
+            replace = apply_choice == 1
+        else:
+            replace = False
+
+        if replace:
+            self.model.clear()
+        for hit in selected_hits:
+            self.model.select(hit.entry.path)
+        total_tokens = sum(estimate_tokens(hit.entry.size) for hit in selected_hits)
+        action = "Replaced" if replace else "Added"
+        self.console.print(
+            f"[green]{action} {len(selected_hits)} file(s).[/green] ~{total_tokens:,} estimated tokens."
+        )
+
+    def build_summaries(self) -> None:
+        """Optionally generate SLM summaries via a llama.cpp server."""
+        if not self.entries:
+            self.console.print("[yellow]No candidates.[/yellow]")
+            return
+        if not self.semantic_config.llm_url:
+            url = ask_text("llama.cpp server URL (e.g. http://127.0.0.1:8080): ", default="")
+            if not url:
+                self.console.print("[yellow]Summary generation cancelled.[/yellow]")
+                return
+            self.semantic_config.llm_url = url
+        if not self.semantic_config.llm_model:
+            self.semantic_config.llm_model = ask_text(
+                "LLM model name: ", default="llama3.2"
+            ) or "llama3.2"
+
+        try:
+            from .semantic import LlamaCppClient
+
+            client = LlamaCppClient(
+                self.semantic_config.llm_url,
+                self.semantic_config.llm_model,
+                self.semantic_config.request_timeout,
+            )
+            retriever = self._get_retriever()
+            retriever.llm_client = client
+            self.console.print("[dim]Generating summaries (cached by content hash + model)…[/dim]")
+            stats = retriever.generate_summaries(self.entries)
+            self.console.print(
+                f"[green]Summaries ready:[/green] {stats.summarized} file(s), "
+                f"{len(stats.errors)} error(s)."
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.console.print(f"[red]Summary generation failed: {exc}[/red]")
 
     def _pick_entry(self, title: str) -> Optional[FileEntry]:
         query = ask_text("Filter by path substring (blank for all): ").lower()
