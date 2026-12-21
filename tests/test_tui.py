@@ -52,6 +52,7 @@ class TUIStateTests(unittest.TestCase):
 
         escape_bindings = [b for b in captured["key_bindings"].bindings if Keys.Escape in b.keys]
         self.assertTrue(escape_bindings)
+        self.assertTrue(escape_bindings[0].eager())
 
         app = SimpleNamespace(exit=lambda exception=None: setattr(app, "exception", exception))
         escape_bindings[0].handler(SimpleNamespace(app=app))

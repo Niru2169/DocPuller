@@ -20,6 +20,7 @@ import re
 from typing import List, Optional, Sequence, Set, Tuple
 
 from prompt_toolkit import Application, prompt
+from prompt_toolkit.application.current import get_app
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import Layout
 from prompt_toolkit.layout.containers import Window
@@ -55,6 +56,19 @@ STYLE = Style(
 )
 
 DEFAULT_HINT = "↑/↓ move  •  Enter select  •  Esc cancel"
+
+# prompt_toolkit waits this long after a bare Esc to decide whether it is the
+# Esc key or the start of an arrow-key sequence.  The 0.5s default makes Esc
+# feel sluggish, so use a short timeout; arrow bytes arrive together and still
+# parse correctly.
+ESCAPE_TIMEOUT = 0.05
+
+
+def _shorten_timeouts() -> None:
+    """Make Esc and single-key shortcuts feel immediate."""
+    app = get_app()
+    app.ttimeoutlen = ESCAPE_TIMEOUT
+    app.timeoutlen = ESCAPE_TIMEOUT
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +117,7 @@ def ask_text(
     """
     bindings = KeyBindings()
 
-    @bindings.add("escape")
+    @bindings.add("escape", eager=True)
     def _cancel(event) -> None:
         # Raising directly here would blow up inside prompt_toolkit's event
         # loop.  exit(exception=...) lets the loop shut down cleanly first,
@@ -116,6 +130,7 @@ def ask_text(
         validator=validator,
         validate_while_typing=False,
         key_bindings=bindings,
+        pre_run=_shorten_timeouts,
     ).strip()
 
 
@@ -161,6 +176,8 @@ def _run_picker(picker, key_bindings: KeyBindings):
         style=STYLE,
         mouse_support=False,
     )
+    application.ttimeoutlen = ESCAPE_TIMEOUT
+    application.timeoutlen = ESCAPE_TIMEOUT
     application.run()
     return picker.result
 
@@ -201,7 +218,7 @@ def choose(
         picker.result = picker.index
         event.app.exit()
 
-    @bindings.add("escape")
+    @bindings.add("escape", eager=True)
     def _cancel(event) -> None:
         event.app.exit()
 
@@ -276,7 +293,7 @@ def checklist(
         picker.result = set(picker.checked)
         event.app.exit()
 
-    @bindings.add("escape")
+    @bindings.add("escape", eager=True)
     def _cancel(event) -> None:
         event.app.exit()
 
@@ -436,7 +453,7 @@ def browse(root: str, entries: Sequence[FileEntry], selected: Set[str]) -> Optio
         else:
             _refresh(event, browser)
 
-    @bindings.add("escape")
+    @bindings.add("escape", eager=True)
     def _done(event) -> None:
         browser.result = set(browser.selected)
         event.app.exit()
